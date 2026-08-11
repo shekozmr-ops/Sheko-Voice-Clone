@@ -1,53 +1,104 @@
-name: Build Sheko APK
-
-on:
-  push:
-    branches:
-      - main
-  workflow_dispatch:
-
-jobs:
-  build-apk:
-    runs-on: ubuntu-latest
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Extract Android project
-        run: |
-          rm -rf android-project
-          mkdir android-project
-          unzip -o Sheko-Ready-To-Upload.zip -d android-project
-          echo "Project files:"
-          find android-project -maxdepth 2 -type f | sort
-
-      - name: Set up JDK 17
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '17'
-
-      - name: Set up Gradle 8.7
-        uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.7'
-
-      - name: Fix Android Gradle Plugin version
+      - name: Fix missing audio functions
         working-directory: android-project
         run: |
-          sed -i 's/id("com.android.application")/id("com.android.application") version "8.5.2"/' app/build.gradle.kts
-          sed -i 's/id("org.jetbrains.kotlin.android")/id("org.jetbrains.kotlin.android") version "1.9.24"/' app/build.gradle.kts
+          python3 - <<'PY'
+          from pathlib import Path
+
+          p = Path("app/src/main/java/com/sheko/voiceclone/MainActivity.kt")
+          s = p.read_text()
+
+          # Add missing functions before the final class closing brace.
+          functions = r'''
+          
+              private fun playLast() {
+                  val file = lastM4a ?: lastWav ?: return
+                  player?.release()
+                  player = MediaPlayer().apply {
+                      setDataSource(file.absolutePath)
+                      prepare()
+                      start()
+                      seek.max = duration
+                  }
+              }
+
+              private fun shareAudio(whatsapp: Boolean) {
+                  val file = lastM4a ?: lastWav ?: return
+
+                  val uri = FileProvider.getUriForFile(
+                      this,
+                      "${BuildConfig.APPLICATION_ID}.fileprovider",
+                      file
+                  )
+
+                  val intent = Intent(Intent.ACTION_SEND).apply {
+                      type = "audio/*"
+                      putExtra(Intent.EXTRA_STREAM, uri)
+                      addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                  }
+
+                  if (whatsapp) {
+                      intent.setPackage("com.whatsapp")
+                  }
+
+                  try {
+                      startActivity(intent)
+                  } catch (e: Exception) {
+                      if (whatsapp) {
+                          intent.setPackage(null)
+                          startActivity(Intent.createChooser(intent, "مشاركة الصوت"))
+                      }
+                  }
+              }
+
+              private fun saveWavCopy() {
+                  val wav = lastWav ?: return
+
+                  try {
+                      val values = ContentValues().apply {
+                          put(
+                              MediaStore.MediaColumns.DISPLAY_NAME,
+                              wav.name
+                          )
+                          put(
+                              MediaStore.MediaColumns.MIME_TYPE,
+                              "audio/wav"
+                          )
+                          put(
+                              MediaStore.MediaColumns.RELATIVE_PATH,
+                              "Music/Sheko Voice Clone"
+                          )
+                      }
+
+                      val uri = contentResolver.insert(
+                          MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
+                          values
+                      )
+
+                      if (uri != null) {
+                          contentResolver.openOutputStream(uri)?.use { output ->
+                              wav.inputStream().use { input ->
+                                  input.copyTo(output)
+                              }
+                          }
+                          status.text = "تم حفظ الصوت"
+                      }
+                  } catch (e: Exception) {
+                      status.text = "فشل حفظ الصوت: ${e.message}"
+                  }
+              }
+          '''
+
+          # Insert before the final closing brace of the class.
+          pos = s.rfind("}")
+          if pos == -1:
+              raise SystemExit("Could not find MainActivity closing brace")
+
+          s = s[:pos] + functions + "\n" + s[pos:]
+          p.write_text(s)
+          print("Missing audio functions added")
+          PY
 
       - name: Build Debug APK
         working-directory: android-project
         run: |
           gradle assembleDebug --no-daemon
-
-      - name: Upload APK
-        uses: actions/upload-artifact@v4
-        with:
-          name: SHEKO-VOICE-CLONE-APK
-          path: android-project/app/build/outputs/apk/debug/app-debug.apk
-          if-no-files-found: error
-          retention-days: 30
